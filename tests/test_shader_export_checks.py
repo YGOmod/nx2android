@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 from types import SimpleNamespace
 import unittest
@@ -50,6 +51,7 @@ class ExportChecks(unittest.TestCase):
         self.behavior = 'ok'; self.reflect = True; self.second_shader = False; self.bad_resource = None
         self.jobs = 1; self.bad_key = None; self.log = io.StringIO(); self.bindings = []
         self.shader_count = 0; self.extra_spv = b''; self.spv_override = None
+        self.zstd = 0
         (self.root / 'pkg').mkdir()
 
     def translate(self, argv, **kwargs):
@@ -76,7 +78,7 @@ class ExportChecks(unittest.TestCase):
         count = self.shader_count or (2 if self.second_shader else 1)
         table.write_text(''.join(f'{self.stage}_test.bin\t0\t0\t{k:016x}\t0\n' for k in range(1, count + 1)))
         (self.root / 'pkg' / f'{self.stage}_test.bin').write_bytes(b'fixture')
-        game = SimpleNamespace(table=lambda name: self.root / name)
+        game = SimpleNamespace(table=lambda name: self.root / name, get=lambda k, d=None: d)
         try: products = importlib.import_module('shader_products')
         except ModuleNotFoundError: products = None
         numeric = {}
@@ -84,19 +86,20 @@ class ExportChecks(unittest.TestCase):
             try: numeric[name] = importlib.import_module(name)
             except ModuleNotFoundError: numeric[name] = None
         env = dict(**numeric, collections=collections, cf=cf, os=os, json=json, struct=struct,
-                   tempfile=tempfile, subprocess=subprocess, dmsv=dmsv, Path=Path, re=re,
+                   tempfile=tempfile, subprocess=subprocess, dmsv=dmsv, Path=Path, re=re, time=time,
                    shader_products=products, GAME=game, MAP=str(table), XLATE_DLL='translator.dll',
                    a=SimpleNamespace(pkg=str(self.root/'pkg'), out=str(self.out), capture=None, keys='',
-                                     jobs=self.jobs, dotnet='dotnet', zstd=0, report=str(self.report)),
+                                     jobs=self.jobs, dotnet='dotnet', zstd=self.zstd, report=str(self.report)),
                    STAGES={'vs': 0, 'cs': 5}, kinds_all=collections.Counter(),
                    captured=lambda _: {}, records=lambda _: [b'fixture'],
                    job_for=lambda key, stage, rec, w: ({'key': key, 'attr': {}}, b''),
                    int_inputs=lambda _: {'0': 'uint'},
                    spirv_bindings=lambda _: (self.bindings, [1, 1, 1], {1: [0, 0, 0], 3: [0, 0, 0]}),
                    refl_bin=lambda cl,c1,hdr: struct.pack('<5I', 0, 0, *hdr),
-                   classify=lambda *args: None)
+                   classify=lambda *args: None,
+                   fork_map=lambda fn, items, J, init=None: [fn(i) for i in items])
         source = TOOLS / 'shader_vk.py'; tree = ast.parse(source.read_text())
-        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ('main', 'remap_handles')]
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ('main', 'remap_handles', 'final_map', '_final_one', '_final_init')]
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), env)
         with mock.patch.dict(os.environ, {'WORK': str(self.root)}), mock.patch.object(subprocess, 'run', side_effect=self.translate), contextlib.redirect_stdout(self.log):
             env['main']()
@@ -217,6 +220,39 @@ void main(){d.smallest=min(d.a.x,d.a.y);d.packed=packHalf2x16(d.a);}
         with dmsv.Bundle(str(self.out)) as b:
             self.assertEqual([(x[0], x[1]) for x in b.entries], [(1, 5)])
 
+    def test_translation_reports_its_progress(self):   # a translation of minutes is not a silence: the count grows line by line
+        self.run_export()
+        lines = self.log.getvalue().splitlines()
+        self.assertIn('progress: translating 1 shaders: 0/1 shaders', lines)
+        self.assertTrue(any(l.startswith('progress: translating 1 shaders: 1/1 shaders (1 of 1 batches,') for l in lines), lines)
+        self.assertTrue(any(l.startswith('translating 1 shaders: 1 batches,') for l in lines), lines)   # the time the pass took
+
+    def test_every_progress_line_means_something_to_the_porter(self):   # the porter reads these lines: a line it cannot read is a lost count
+        sys.path.insert(0, str(ROOT))
+        from porter.pipeline import shader_progress
+        self.shader_count = 2; self.jobs = 2
+        self.run_export()
+        progress = [l for l in self.log.getvalue().splitlines() if l.startswith('progress:')]
+        self.assertTrue(progress, self.log.getvalue())
+        for line in progress:
+            parsed = shader_progress(line)
+            self.assertIsNotNone(parsed, line)
+            self.assertEqual(parsed[2], 2, line)   # the count of the shaders of the pass
+
+    @unittest.skipUnless(dmsv.zstd_mod(), 'no zstd in this Python')
+    def test_compression_reports_its_progress(self):   # the bundle's SPIR-V is compressed after the translation: that wait is not a silence either
+        sys.path.insert(0, str(ROOT))
+        from porter.pipeline import shader_progress
+        self.shader_count = 2; self.zstd = 3
+        self.run_export()
+        lines = [l for l in self.log.getvalue().splitlines() if l.startswith('progress: compressing')]
+        self.assertTrue(lines, self.log.getvalue())
+        for line in lines:
+            parsed = shader_progress(line)
+            self.assertIsNotNone(parsed, line)
+            self.assertEqual(parsed[0], 'compressing 2 shaders'); self.assertEqual(parsed[2], 2)
+        self.assertTrue(any(re.search(r'/2 shaders \(\d+s\)$', l) for l in lines), lines)
+
     def test_export_does_not_retain_all_translated_modules(self):
         # One 256 KiB OpSourceContinued per module: retaining all 64 products
         # adds 16 MiB even with compression off and a single translation job.
@@ -310,6 +346,26 @@ class ProductValidation(unittest.TestCase):
                 dmsv.write(str(path), [], level=level)
                 empty = dict(schema=1, expected=[['0000000000000001',5]], failed=[['0000000000000001', 'no output']])
                 self.assertEqual(shader_products.check_bundle(path, empty), (0, 1, False))
+
+
+class ForkPoolInTheRealModuleTest(unittest.TestCase):
+    """The harness above execs shader_vk.py's functions with a fork_map of its own, so a fork pool left out of the
+    branch failed only on a port. These run the module itself: its imports, and the pool it runs the passes in."""
+
+    def test_shader_vk_imports_the_fork_pool_it_runs_on(self):
+        p = subprocess.run([sys.executable, str(TOOLS / 'shader_vk.py'), '--help'], capture_output=True, text=True,
+                           env=dict(os.environ, DM_GAME='0100000000010000'))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('usage: shader_vk.py', p.stdout)
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'forkpool forks: where fork does not exist final_map runs in order')
+    def test_the_fork_pool_runs_the_work_in_two_children(self):
+        snippet = (f'import sys; sys.path.insert(0, {str(ROOT / "nxnative/dm/gfx/tools")!r})\n'
+                   'from forkpool import fork_map\n'
+                   'print(fork_map(lambda n: n * 2, [1, 2, 3, 4], 2))\n')
+        p = subprocess.run([sys.executable, '-c', snippet], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), '[2, 4, 6, 8]')
 
 
 if __name__ == '__main__': unittest.main()
