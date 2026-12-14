@@ -295,6 +295,8 @@ NVN(nvnSamplerPoolGetMemoryOffset, ptrdiff_t, const NVNsamplerPool *sp) { return
 NVN(nvnSamplerPoolGetSize, int, const NVNsamplerPool *sp) { return ((const dpool_t *)sp)->n; }
 
 // ---------- Textures ----------
+static struct glpres { uint32_t name; int src[4], dst[4]; const tex_t *win; int mirror; } g_glpres;   // the GL frame waiting for its present (CopyTextureToTexture from a TEX_GL texture)
+__attribute__((weak)) void dm_gl_present_texture(uint32_t name, const int src[4], const int dst[4], int ww, int wh, int mirror);   // dm/android/gl_android.c
 #define TB(b) ((tex_builder_t *)(b))
 NVN(nvnTextureBuilderSetDefaults, void, NVNtextureBuilder *b) {
     NVNdevice *dev = TB(b)->dev; memset(b, 0, sizeof(tex_builder_t)); TB(b)->dev = dev;
@@ -316,6 +318,11 @@ NVN(nvnTextureBuilderSetPackagedTextureLayout, void, NVNtextureBuilder *b, const
     TB(b)->has_layout = l != NULL; if (l) memcpy(TB(b)->layout, l->layout, 8);
     TB(b)->d.pkg_block_h = l ? l->layout[0] + 1 : 0;
 }
+// An OpenGL texture as an NVN texture (NVN's GL interop). The host's NVN is Vulkan and the GL layer is the device's OpenGL ES (dm/android/gl_android.c): they share no
+// images, so the texture made from it (magic TEX_GL, the GL name in off) has no host image. Freddy Fazbear's Pizzeria Simulator and Ultimate Custom Night draw each frame
+// with GL into a texture, copy it into an NVN window texture (CopyTextureToTexture) and present that; the copy and the present then go to the GL layer (dm_gl_present_texture)
+NVN(nvnTextureBuilderSetGLTextureName, void, NVNtextureBuilder *b, uint32_t name) { TB(b)->gl_name = name; }
+NVN(nvnTextureBuilderGetGLTextureName, uint32_t, const NVNtextureBuilder *b) { return ((const tex_builder_t *)b)->gl_name; }
 NVN(nvnTextureBuilderGetFlags, NVNtextureFlags, const NVNtextureBuilder *b) { return (NVNtextureFlags)((const tex_builder_t *)b)->d.flags; }
 static uint64_t g_layout_logged;
 static void log_layout(const tex_builder_t *b, const nvn_texlayout *L) {
@@ -488,6 +495,12 @@ int nvn_flushed(const void *p, uint64_t n) {   // whether the CPU flushed any of
 }
 NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b) {
     const tex_builder_t *s = (const tex_builder_t *)b; tex_t *o = TX(t);
+    if (s->gl_name) {   // a GL texture's alias (SetGLTextureName): no host image, the GL name in off
+        if (o->magic == MAGIC('T', 'E', 'X', 0) && o->serial) { ft_del(o->serial); mtl_tex_release(o); }
+        memset(o, 0, sizeof *o); o->magic = TEX_GL; o->d = s->d; o->off = s->gl_name;
+        static int n; if (n++ < 4) LOG("[nvn] texture over GL texture %u: its copies to an NVN window are presented by the GL layer", s->gl_name);
+        return 1;
+    }
     // Re-initializing a texture object that is still live (without a Finalize first): release the host texture of the old serial first. SMBW re-initializes its transient render targets on the same object every frame and never Finalizes them;
     //   previously every init created a new private MTLTexture and the old one stayed in the serial table forever, so GPU memory grew about 13 MB per frame (killed by the memory watchdog at 24 GB)
     //   The old serial also leaves the first-touch list (ft_del, as Finalize does): kept, every such re-initialization added an entry that only a write to its pages removed, and the per-submission poll walked them all
@@ -532,7 +545,7 @@ NVN(nvnTextureInitialize, NVNboolean, NVNtexture *t, const NVNtextureBuilder *b)
     ft_add(o);
     return 1;
 }
-NVN(nvnTextureFinalize, void, NVNtexture *t) { ft_del(TX(t)->serial); mtl_tex_release(TX(t)); TX(t)->magic = 0; }
+NVN(nvnTextureFinalize, void, NVNtexture *t) { if (TX(t)->magic == TEX_GL) { TX(t)->magic = 0; return; } ft_del(TX(t)->serial); mtl_tex_release(TX(t)); TX(t)->magic = 0; }
 NVN(nvnTextureGetFlags, NVNtextureFlags, const NVNtexture *t) { return (NVNtextureFlags)CTX(t)->d.flags; }
 NVN(nvnTextureGetWidth, int, const NVNtexture *t) { return (int)CTX(t)->d.width; }
 NVN(nvnTextureGetHeight, int, const NVNtexture *t) { return (int)CTX(t)->d.height; }
@@ -807,7 +820,15 @@ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
     // Under asynchronous replay a sync is fenced while the replay thread records the command buffer the game just submitted, so an immediate
     // TIMEOUT for the not-yet-fenced object made Final Fantasy Resonance abort through nn::diag at start-up: wait for the queued jobs first.
     if (!o->fenced && nvn_async()) nvn_jobs_wait_queued(timeout);
-    if (!o->fenced) { SEQ("syncwait %p unfenced", (void *)s); return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED; }
+    if (!o->fenced) {
+        // KTGL (ROTK XIV) parks its queue waiting on a sync nobody fences (issue #756): a profile may count a never-fenced
+        // sync as already signaled instead of timing out (the treatment PR #436 documented for KTGL, kept out of the global build)
+        static int unfenced_signaled = -1;
+        if (unfenced_signaled < 0) { const char *e = getenv("DM_NVN_UNFENCED_SIGNALLED"); unfenced_signaled = e && atoi(e) != 0; }
+        SEQ("syncwait %p unfenced%s", (void *)s, unfenced_signaled ? " -> signaled" : "");
+        if (unfenced_signaled) return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED;
+        return NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED;
+    }
     if (nvn_fence_wait(o->fence, 0)) { SEQ("syncwait %p kind %u already", (void *)s, o->fenced); return NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED; }
     uint64_t t0 = now_ns(); int r = nvn_fence_wait(o->fence, timeout);
     SEQ("syncwait %p kind %u timeout %llu waited %.2f ms -> %d", (void *)s, o->fenced, (unsigned long long)timeout, (now_ns() - t0) / 1e6, r);
@@ -1265,6 +1286,10 @@ NVN(nvnCommandBufferClearTextureui, void, NVNcommandBuffer *c, const NVNtexture 
 }
 NVN(nvnCommandBufferCopyTextureToTexture, void, NVNcommandBuffer *c, const NVNtexture *s, const NVNtextureView *sv, const NVNcopyRegion *sr,
     const NVNtexture *d, const NVNtextureView *dv, const NVNcopyRegion *dr, int flags) {
+    if (CTX(s)->magic == TEX_GL) {   // a GL texture into an NVN window texture: kept for the next QueuePresentTexture (see SetGLTextureName); its MIRROR_Y goes with it
+        g_glpres = (struct glpres){(uint32_t)CTX(s)->off, {sr->xoffset, sr->yoffset, sr->width, sr->height}, {dr->xoffset, dr->yoffset, dr->width, dr->height}, CTX(d), (flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) != 0}; (void)c; (void)sv; (void)dv;
+        return;
+    }
     p_copy_t2t *o = REC_SNAP(c, OP_COPY_T2T, p_copy_t2t, 2); o->src = tex_snap(o, SNAP_OFF(p_copy_t2t), 0, s, (uint64_t)__builtin_return_address(0)); o->dst = tex_snap(o, SNAP_OFF(p_copy_t2t), 1, d, (uint64_t)__builtin_return_address(0));
     copy_view(&o->sv, &o->has_sv, sv); copy_view(&o->dv, &o->has_dv, dv); o->sr = *sr; o->dr = *dr; o->flags = flags;
 }
@@ -2124,6 +2149,12 @@ static void engine_dyn_tick(uint64_t presents) {
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     (void)q; win_t *o = (win_t *)w; o->presents++; SEQ("present %d", idx);
+    if (g_glpres.name) {   // the frame is a GL texture (SetGLTextureName): the GL layer shows it, the NVN window texture holds nothing of it
+        struct glpres g = g_glpres; g_glpres.name = 0; (void)idx;
+        if (dm_gl_present_texture) dm_gl_present_texture(g.name, g.src, g.dst, g.win ? (int)g.win->d.width : g.dst[2], g.win ? (int)g.win->d.height : g.dst[3], g.mirror);
+        else { static int n; if (!n++) LOG("[nvn] [RED] a GL texture presented through an NVN window: this host has no GL layer for it"); }
+        g_frame++; return;
+    }
     dm_fps_lock_tick();
     if (dm_fps_state) { static int was; int c = fps_step_cap(); if (c != was) { LOG("[nvn] frame step cap %d → %d fps at present %llu%s", was, c, (unsigned long long)o->presents, c == 30 && was == 60 ? " (prerendered movie)" : ""); was = c; } }
     if (dm_fps_state) dyn_scale_tick(o->presents);
@@ -2369,8 +2400,16 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL 
     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
     return a;
 }
+#ifdef __ANDROID__   // android/gfx_vk_core.c "Sparse pools": physical pools homed in the low part of a big sparse pool (weak: a backend without it keeps the page table only)
+int vk_sparse_home(uint64_t vbase, uint64_t voff, uint64_t phys, uint64_t n) __attribute__((weak));
+void vk_sparse_unmap(uint64_t vbase, uint64_t voff, uint64_t n) __attribute__((weak));
+void vk_sparse_drop(uint64_t vbase) __attribute__((weak));
+#endif
 static void vpool_drop(pool_t *o) {   // caller holds the replay lock and g_vp_mu
     struct vpool *v = o->vp; if (!v) return;
+#ifdef __ANDROID__
+    if (vk_sparse_drop) vk_sparse_drop((uint64_t)(uintptr_t)v->base);
+#endif
     for (int k = 0; k < v->nrun; k++) mtl_pool_del(v->base + v->run[k].lo);
     munmap(v->base, v->len);
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
@@ -2420,6 +2459,9 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
         return 1;
     }
     if (!r->phys) {   // unmap: inaccessible pages again
+#ifdef __ANDROID__
+        if (vk_sparse_unmap) vk_sparse_unmap((uint64_t)(uintptr_t)v->base, (uint64_t)r->voff, r->size);   // (the pools homed there get their own pages back first)
+#endif
         if (mmap((void *)to, r->size, PROT_NONE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) { LOG("[RED] virtual pool unmap %#lx+%#llx failed (errno %d)", (unsigned long)to, (unsigned long long)r->size, errno); return 0; }
         vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 0); return 1;
     }
@@ -2427,6 +2469,13 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     vm_prot_t cur, max;
     kern_return_t kr = vm_remap(mach_task_self(), &to, r->size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from, FALSE, &cur, &max, VM_INHERIT_NONE);
     if (kr == KERN_NOT_SUPPORTED) {   // Android: private memory cannot be aliased (darwin_compat.c vm_remap), so the page table alone, as for an unaligned request above
+#ifdef __ANDROID__
+        // but a whole physical pool mapped into the low part of a big pool (not OCTOPATH TRAVELER's per-texture pools) is homed there: its pages become the window's,
+        // seen at both addresses and by the GPU as one buffer (android/gfx_vk_core.c "Sparse pools")
+        if (vk_sparse_home && v->size > DM_GAME_APP_POOL && vk_sparse_home((uint64_t)(uintptr_t)v->base, (uint64_t)r->voff, (uint64_t)from, r->size)) {
+            uint64_t end = (uint64_t)r->voff + r->size; if (end > v->top) v->top = end; return 1;
+        }
+#endif
         static _Atomic uint64_t n; if (!atomic_fetch_add(&n, 1)) LOG("[nvn] virtual pool %p: the host cannot alias physical pages here: mappings are kept in the page table only (textures read it, the GPU cannot address the pool)", (const void *)v->pool);
         return 1;
     }
@@ -2916,6 +2965,16 @@ static int write_region_bl(const tex_t *t, unsigned level, unsigned layer, const
         }
     return 0;
 }
+// Only the level and layers the region writes are made writable and stamped as written, not the whole storage: Vulkan's upload of a written texture takes only
+// the levels and layers whose pages were written since (gfx_vk_tex.c pkg_upload_). NieR:Automata writes regions of 512x512 arrays of 16 and 32 MB about 70
+// times a frame, and every call marked the whole array written: the replay deswizzled and uploaded all of it again, 8 to 33 MB a frame (2.8 to 12.8 ms)
+static void prepare_region(const tex_t *t, unsigned level, unsigned layer0, int nz) {
+    for (int z = 0; z < nz; z++) {
+        uint64_t off, len;
+        if (!nvn_tex_level_slice(&t->d, &t->L, level, layer0 + (unsigned)z, &off, &len)) { dm_guest_write_prepare(t->mem, t->L.size); return; }
+        dm_guest_write_prepare(t->mem + off, len);
+    }
+}
 static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img) {
     if (!t->mem) { LOG("[RED] WriteTexels: texture has no storage"); return; }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
@@ -2924,7 +2983,7 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D, nz = r->depth ? r->depth : 1;
     if (!is3d) {
         size_t wb0 = (size_t)((r->width + bw - 1) / bw) * bpb, row0 = row ? row : wb0, img0 = img ? img : row0 * (size_t)((r->height + bh - 1) / bh);
-        dm_guest_write_prepare(t->mem, t->L.size);
+        prepare_region(t, level, layer0 + (unsigned)r->zoffset, nz);
         int ok = 1;
         for (int z = 0; z < nz && ok; z++) ok = !write_region_bl(t, level, layer0 + (unsigned)(r->zoffset + z), r, src + (size_t)z * img0, row0, bw, bh, bpb);
         if (ok) { mtl_tex_cpu_written(t); return; }

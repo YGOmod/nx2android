@@ -6,7 +6,7 @@ Left out because they have an official Android release: Unpacking (ported here a
 
 "Profile here": `nxnative/dm/games/<title ID>/` has the game's profile from nxnative. "Upstream profile": only seedds/nxnative has one, to read as a reference or starter, not to pull. "60 fps with X" is upstream's note: they run that update at 60 fps (30 on the Switch).
 
-**158 / 200 ported**
+**166 / 207 ported**
 
 - [x] 13 Sentinels: Aegis Rim (Asia) · `01008D7016438000`
 - [x] 13 Sentinels: Aegis Rim · `01003FC01670C000`
@@ -62,6 +62,7 @@ Left out because they have an official Android release: Unpacking (ported here a
 - [x] Five Nights at Freddy's: Sister Location · `01003B200E440000`
 - [x] FM24 Touch · `01008B101B87A000`
 - [x] Football Manager 26 Touch · `0100D4A023450000`
+- [x] Freddy Fazbear's Pizzeria Simulator · `01009C000E442000`
 - [x] Graveyard Keeper · `0100B6800B5C8000`
 - [x] Graveyard Keeper 2 · `0100005027A18000`
 - [x] Hades II · `0100A00019DE0000`
@@ -75,10 +76,11 @@ Left out because they have an official Android release: Unpacking (ported here a
 - [x] Kirby and the Forgotten Land · `01004D300C5AE000`
 - [x] Kirby's Return to Dream Land Deluxe · `01006B601380E000` · needs the console's firmware for its fonts
 - [x] Kubits Gallery · `0100D5701E874000`
-- [x] Library of Ruina · `0100E7A019246000` · profile here · boots; stays on the opening movie's last picture
+- [x] Library of Ruina · `0100E7A019246000`
 - [x] Logic Pic · `0100ADE018E72000`
 - [x] Lonely Mountains: Downhill · `0100A0C00E0DE000` · Retroid Pocket 6 / PurpleVK; brief visual glitches
 - [x] Luigi's Mansion 3 · `0100DCA0064A6000` · profile here · 60 fps with 1.4.0
+- [x] Magical Girl Witch Trials · `01006C5027060000`
 - [ ] Mario + Rabbids Kingdom Battle · `010067300059A000` · upstream profile
 - [ ] Mario + Rabbids Sparks of Hope · `0100317013770000` · upstream profile
 - [ ] Mario Kart 8 Deluxe · `0100152000022000` · profile here · no Mii heads
@@ -87,8 +89,9 @@ Left out because they have an official Android release: Unpacking (ported here a
 - [x] Mega Man Battle Network Legacy Collection Vol. 1 · `010038E016264000`
 - [x] Mega Man Battle Network Legacy Collection Vol. 2 · `0100734016266000`
 - [x] Metroid Dread · `010093801237C000`
-- [ ] Monster Hunter Rise · `0100B04011742000` · profile here · 60 fps with 16.0.2
+- [x] Monster Hunter Rise · `0100B04011742000`
 - [ ] Monster Train 2 · `010051701FB46000` · profile here · 60 fps with 1.1.1 · only the first Monster Train is on mobile
+- [x] Mortal Kombat 1 · `01006560184E6000` · experimental
 - [x] Mortal Kombat 11 · `0100F2200C984000`
 - [x] Moving Out · `0100C4C00E73E000`
 - [x] Moving Out 2 · `010065D018172000`
@@ -141,6 +144,8 @@ Left out because they have an official Android release: Unpacking (ported here a
 - [x] Piczle Cross: Rune Factory · `0100147020984000`
 - [x] Piczle Cross: Story of Seasons · `01003F201C5BA000`
 - [x] Piczle Lines 2: Into the Puzzleverse · `01008B1019442000`
+- [x] Piczle Lines DX · `01006960121A8001`
+- [x] Piczle Lines DX 500 More Puzzles! · `01006960121A8002`
 - [x] Piczle Puzzle and Watch Collection · `01001A30155B6000`
 - [ ] Pikmin 4 · `0100B7C00933A000` · upstream profile
 - [x] Pixel Puzzle Makeout League · `010000E00E612000`
@@ -193,9 +198,11 @@ Left out because they have an official Android release: Unpacking (ported here a
 - [x] Tomodachi Life: Living the Dream · `010051F0207B2000`
 - [x] Toy Story 3 Complete Edition · `01001DC025BC4000` · Galaxy S23 Ultra; shaders in Octane zips, skinned characters need the USCALED vertex fetch fix
 - [x] Trials of Mana (Korean release) · `0100E2D00FE90000`
+- [x] Ultimate Custom Night · `010033500E444000`
 - [x] Ultra Kaiju Monster Rancher · `01008E0019388000` · AYN Odin 2 / Turnip; tested through the tutorials and battles
 - [x] UNDER NIGHT IN-BIRTH Exe:Late[cl-r] · `010038C00EC34000`
 - [x] UNDER NIGHT IN-BIRTH II Sys:Celes · `0100BD401D18A000`
+- [x] Unicorn Overlord (Asia) · `010054B01AD92000`
 - [x] Unicorn Overlord · `010069401ADB8000` · boots; saving and a full battle not tested yet
 - [x] Untitled Goose Game · `010082400BCC6000`
 - [x] Village in the Shade · `0100254027E50000`
